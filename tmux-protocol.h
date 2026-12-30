@@ -1,4 +1,4 @@
-/* $OpenBSD$ */
+/* $OpenBSD: tmux-protocol.h,v 1.4 2026/12/17 09:36:05 nicm Exp $ */
 
 /*
  * Copyright (c) 2021 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -25,6 +25,7 @@
 /* Message types. */
 enum msgtype {
 	MSG_VERSION = 12,
+	MSG_HELLO,
 
 	MSG_IDENTIFY_FLAGS = 100,
 	MSG_IDENTIFY_TERM,
@@ -67,7 +68,8 @@ enum msgtype {
 	MSG_WRITE,
 	MSG_WRITE_READY,
 	MSG_WRITE_CLOSE,
-	MSG_READ_CANCEL
+	MSG_READ_CANCEL,
+	MSG_WRITE_DONE
 };
 
 /*
@@ -114,6 +116,11 @@ struct msg_write_ready {
 
 struct msg_write_close {
 	int	stream;
+};
+
+struct msg_write_done {
+	int	stream;
+	int	error;
 };
 
 #endif /* TMUX_PROTOCOL_H */

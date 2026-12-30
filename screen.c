@@ -1,4 +1,4 @@
-/* $OpenBSD$ */
+/* $OpenBSD: screen.c,v 1.118 2026/12/30 09:56:01 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -37,6 +37,7 @@ struct screen_sel {
 	u_int		 ey;
 
 	u_int		 clipx;
+	u_int		 offx;
 
 	struct grid_cell cell;
 };
@@ -50,7 +51,8 @@ struct screen_title_entry {
 TAILQ_HEAD(screen_titles, screen_title_entry);
 
 static void	screen_resize_y(struct screen *, u_int, int, u_int *);
-static void	screen_reflow(struct screen *, u_int, u_int *, u_int *, int);
+static void	screen_reflow(struct screen *, u_int, u_int *, u_int *, int,
+		    int);
 
 /* Free titles stack. */
 static void
@@ -69,6 +71,7 @@ screen_free_titles(struct screen *s)
 
 	free(s->titles);
 	s->titles = NULL;
+	s->ntitles = 0;
 }
 
 /* Create a new screen. */
@@ -80,6 +83,7 @@ screen_init(struct screen *s, u_int sx, u_int sy, u_int hlimit)
 
 	s->title = xstrdup("");
 	s->titles = NULL;
+	s->ntitles = 0;
 	s->path = NULL;
 
 	s->cstyle = SCREEN_CURSOR_DEFAULT;
@@ -91,12 +95,9 @@ screen_init(struct screen *s, u_int sx, u_int sy, u_int hlimit)
 	s->tabs = NULL;
 	s->sel = NULL;
 
-#ifdef ENABLE_SIXEL
-	TAILQ_INIT(&s->images);
-	TAILQ_INIT(&s->saved_images);
-#endif
-
+	s->write_lines = NULL;
 	s->write_list = NULL;
+	s->write_start = s->write_end = s->scroll_lines = 0;
 	s->hyperlinks = NULL;
 
 	screen_reinit(s);
@@ -123,16 +124,11 @@ screen_reinit(struct screen *s)
 	s->saved_cy = UINT_MAX;
 
 	screen_reset_tabs(s);
-
+	grid_free_lines(s->grid, s->grid->hsize, s->grid->sy);
 	grid_clear_lines(s->grid, s->grid->hsize, s->grid->sy, 8);
 
 	screen_clear_selection(s);
 	screen_free_titles(s);
-
-#ifdef ENABLE_SIXEL
-	image_free_all(s);
-#endif
-
 	screen_set_progress_bar(s, PROGRESS_BAR_HIDDEN, 0);
 	screen_reset_hyperlinks(s);
 }
@@ -167,9 +163,6 @@ screen_free(struct screen *s)
 		hyperlinks_free(s->hyperlinks);
 	screen_free_titles(s);
 
-#ifdef ENABLE_SIXEL
-	image_free_all(s);
-#endif
 }
 
 /* Reset tabs to default, eight spaces apart. */
@@ -190,14 +183,39 @@ screen_reset_tabs(struct screen *s)
 void
 screen_set_default_cursor(struct screen *s, struct options *oo)
 {
-	int	c;
+	struct grid_cell	gc;
+	int			c;
 
-	c = options_get_number(oo, "cursor-colour");
-	s->default_ccolour = c;
+	style_apply(&gc, oo, "cursor-colour", NULL);
+	s->default_ccolour = gc.fg;
 
 	c = options_get_number(oo, "cursor-style");
 	s->default_mode = 0;
 	screen_set_cursor_style(c, &s->default_cstyle, &s->default_mode);
+}
+
+/* Set copy mode cursor style and colour from options. */
+void
+screen_set_copy_cursor(struct screen *s, struct options *oo)
+{
+	struct grid_cell	gc;
+	const char	*colour;
+	int		 c;
+
+	screen_set_default_cursor(s, global_w_options);
+
+	colour = options_get_string(oo, "copy-mode-cursor-colour");
+	if (*colour != '\0') {
+		style_apply(&gc, oo, "copy-mode-cursor-colour", NULL);
+		s->default_ccolour = gc.fg;
+	}
+
+	c = options_get_number(oo, "copy-mode-cursor-style");
+	if (c == 0)
+		return;
+
+	s->default_mode = 0;
+	screen_set_cursor_style(c - 1, &s->default_cstyle, &s->default_mode);
 }
 
 /* Set screen cursor style and mode. */
@@ -245,11 +263,11 @@ screen_set_cursor_colour(struct screen *s, int colour)
 
 /* Set screen title. */
 int
-screen_set_title(struct screen *s, const char *title)
+screen_set_title(struct screen *s, const char *title, int flags)
 {
 	char	*new_title;
 
-	new_title = clean_name(title, "#");
+	new_title = clean_name(title, flags|CLEAN_NOSLASH);
 	if (new_title == NULL)
 		return (0);
 	free(s->title);
@@ -259,11 +277,11 @@ screen_set_title(struct screen *s, const char *title)
 
 /* Set screen path. */
 int
-screen_set_path(struct screen *s, const char *path)
+screen_set_path(struct screen *s, const char *path, int flags)
 {
 	char	*new_path;
 
-	new_path = clean_name(path, "#");
+	new_path = clean_name(path, flags|CLEAN_NOSLASH);
 	if (new_path == NULL)
 		return (0);
 	free(s->path);
@@ -277,6 +295,16 @@ screen_push_title(struct screen *s)
 {
 	struct screen_title_entry *title_entry;
 
+	log_debug("%s: %u", __func__, s->ntitles);
+
+	while (s->ntitles >= 10) {
+		title_entry = TAILQ_LAST(s->titles, screen_titles);
+		free(title_entry->text);
+		TAILQ_REMOVE(s->titles, title_entry, entry);
+		free(title_entry);
+		s->ntitles--;
+	}
+
 	if (s->titles == NULL) {
 		s->titles = xmalloc(sizeof *s->titles);
 		TAILQ_INIT(s->titles);
@@ -284,6 +312,7 @@ screen_push_title(struct screen *s)
 	title_entry = xmalloc(sizeof *title_entry);
 	title_entry->text = xstrdup(s->title);
 	TAILQ_INSERT_HEAD(s->titles, title_entry, entry);
+	s->ntitles++;
 }
 
 /*
@@ -297,14 +326,15 @@ screen_pop_title(struct screen *s)
 
 	if (s->titles == NULL)
 		return;
+	log_debug("%s: %u", __func__, s->ntitles);
 
 	title_entry = TAILQ_FIRST(s->titles);
 	if (title_entry != NULL) {
-		screen_set_title(s, title_entry->text);
-
+		free(s->title);
+		s->title = title_entry->text;
 		TAILQ_REMOVE(s->titles, title_entry, entry);
-		free(title_entry->text);
 		free(title_entry);
+		s->ntitles--;
 	}
 }
 
@@ -319,7 +349,6 @@ screen_set_progress_bar(struct screen *s, enum progress_bar_state pbs, int p)
 	if (p >= 0 && pbs != PROGRESS_BAR_INDETERMINATE)
 		s->progress_bar.progress = p;
 }
-
 
 /* Resize screen with options. */
 void
@@ -340,6 +369,8 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
 	if (sy < 1)
 		sy = 1;
 
+	if (sx != screen_size_x(s) || sy != screen_size_y(s))
+		s->grid->resize_generation++;
 	if (sx != screen_size_x(s)) {
 		s->grid->sx = sx;
 		screen_reset_tabs(s);
@@ -349,12 +380,8 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
 	if (sy != screen_size_y(s))
 		screen_resize_y(s, sy, eat_empty, &cy);
 
-#ifdef ENABLE_SIXEL
-	image_free_all(s);
-#endif
-
 	if (reflow)
-		screen_reflow(s, sx, &cx, &cy, cursor);
+		screen_reflow(s, sx, &cx, &cy, eat_empty, cursor);
 
 	if (cy >= s->grid->hsize) {
 		s->cx = cx;
@@ -383,6 +410,9 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 {
 	struct grid	*gd = s->grid;
 	u_int		 needed, available, oldy, i;
+#ifdef ENABLE_IMAGES
+	u_int		 oldsize = gd->hsize + gd->sy;
+#endif
 
 	if (sy == 0)
 		fatalx("zero size");
@@ -409,6 +439,12 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 			if (available > 0) {
 				if (available > needed)
 					available = needed;
+#ifdef ENABLE_IMAGES
+				for (i = oldy - available; i < oldy; i++) {
+					image_grid_free_line(gd,
+					    &gd->linedata[gd->hsize + i]);
+				}
+#endif
 				grid_view_delete_lines(gd, oldy - available,
 				    available, 8);
 			}
@@ -424,6 +460,7 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 		if (gd->flags & GRID_HISTORY) {
 			gd->hscrolled += needed;
 			gd->hsize += needed;
+			grid_compact_history(gd, needed);
 		} else if (needed > 0 && available > 0) {
 			if (available > needed)
 				available = needed;
@@ -431,6 +468,12 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 			(*cy) -= available;
 		}
 	}
+
+#ifdef ENABLE_IMAGES
+	/* Free any images. */
+	for (i = gd->hsize + sy; i < oldsize; i++)
+		image_grid_free_line(gd, &gd->linedata[i]);
+#endif
 
 	/* Resize line array. */
 	grid_adjust_lines(gd, gd->hsize + sy);
@@ -466,9 +509,8 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 
 /* Set selection. */
 void
-screen_set_selection(struct screen *s, u_int sx, u_int sy,
-    u_int ex, u_int ey, u_int rectangle, u_int clipx, int modekeys,
-    struct grid_cell *gc)
+screen_set_selection(struct screen *s, u_int sx, u_int sy, u_int ex, u_int ey,
+    u_int rectangle, int modekeys, struct grid_cell *gc)
 {
 	if (s->sel == NULL)
 		s->sel = xcalloc(1, sizeof *s->sel);
@@ -482,7 +524,16 @@ screen_set_selection(struct screen *s, u_int sx, u_int sy,
 	s->sel->sy = sy;
 	s->sel->ex = ex;
 	s->sel->ey = ey;
-	s->sel->clipx = clipx;
+}
+
+/* Translate visible columns to selection coordinates. */
+void
+screen_set_selection_offset(struct screen *s, u_int clipx, u_int offx)
+{
+	if (s->sel != NULL) {
+		s->sel->clipx = clipx;
+		s->sel->offx = offx;
+	}
 }
 
 /* Clear selection. */
@@ -512,6 +563,7 @@ screen_check_selection(struct screen *s, u_int px, u_int py)
 		return (0);
 	if (px < sel->clipx)
 		return (0);
+	px = px - sel->clipx + sel->offx;
 
 	if (sel->rectangle) {
 		if (sel->sy < sel->ey) {
@@ -634,7 +686,8 @@ screen_select_cell(struct screen *s, struct grid_cell *dst,
 
 /* Reflow wrapped lines. */
 static void
-screen_reflow(struct screen *s, u_int new_x, u_int *cx, u_int *cy, int cursor)
+screen_reflow(struct screen *s, u_int new_x, u_int *cx, u_int *cy,
+    int eat_empty, int cursor)
 {
 	u_int	wx, wy;
 
@@ -644,7 +697,7 @@ screen_reflow(struct screen *s, u_int new_x, u_int *cx, u_int *cy, int cursor)
 		    wy);
 	}
 
-	grid_reflow(s->grid, new_x);
+	grid_reflow(s->grid, new_x, eat_empty ? *cy : UINT_MAX);
 
 	if (cursor) {
 		grid_unwrap_position(s->grid, cx, cy, wx, wy);
@@ -660,16 +713,12 @@ screen_reflow(struct screen *s, u_int new_x, u_int *cx, u_int *cy, int cursor)
  * Enter alternative screen mode. A copy of the visible screen is saved and the
  * history is not updated.
  */
-void
+int
 screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 {
 	u_int		 sx, sy;
-#ifdef ENABLE_SIXEL
-	struct image	*im;
-#endif
-
 	if (SCREEN_IS_ALTERNATE(s))
-		return;
+		return 0;
 	sx = screen_size_x(s);
 	sy = screen_size_y(s);
 
@@ -681,27 +730,20 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 	}
 	memcpy(&s->saved_cell, gc, sizeof s->saved_cell);
 
-#ifdef ENABLE_SIXEL
-	TAILQ_CONCAT(&s->saved_images, &s->images, entry);
-	TAILQ_FOREACH(im, &s->saved_images, entry)
-	    im->list = &s->saved_images;
-#endif
-
+	grid_free_lines(s->grid, screen_hsize(s), sy);
 	grid_view_clear(s->grid, 0, 0, sx, sy, 8);
 
 	s->saved_flags = s->grid->flags;
 	s->grid->flags &= ~GRID_HISTORY;
+
+	return 1;
 }
 
 /* Exit alternate screen mode and restore the copied grid. */
-void
+int
 screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 {
 	u_int		 sx = screen_size_x(s), sy = screen_size_y(s);
-#ifdef ENABLE_SIXEL
-	struct image	*im;
-#endif
-
 	/*
 	 * If the current size is different, temporarily resize to the old size
 	 * before copying back.
@@ -726,8 +768,12 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 			s->cx = screen_size_x(s) - 1;
 		if (s->cy > screen_size_y(s) - 1)
 			s->cy = screen_size_y(s) - 1;
-		return;
+		return 0;
 	}
+
+	/* Clamp cursor to the current screen size. */
+	if (s->cy > screen_size_y(s) - 1)
+		s->cy = screen_size_y(s) - 1;
 
 	/* Restore the saved grid. */
 	grid_duplicate_lines(s->grid, screen_hsize(s), s->saved_grid, 0,
@@ -744,17 +790,12 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 	grid_destroy(s->saved_grid);
 	s->saved_grid = NULL;
 
-#ifdef ENABLE_SIXEL
-	image_free_all(s);
-	TAILQ_CONCAT(&s->images, &s->saved_images, entry);
-	TAILQ_FOREACH(im, &s->images, entry)
-	    im->list = &s->images;
-#endif
-
 	if (s->cx > screen_size_x(s) - 1)
 		s->cx = screen_size_x(s) - 1;
 	if (s->cy > screen_size_y(s) - 1)
 		s->cy = screen_size_y(s) - 1;
+
+	return 1;
 }
 
 /* Get mode as a string. */
@@ -787,6 +828,8 @@ screen_mode_to_string(int mode)
 		strlcat(tmp, "CURSOR_BLINKING,", sizeof tmp);
 	if (mode & MODE_CURSOR_VERY_VISIBLE)
 		strlcat(tmp, "CURSOR_VERY_VISIBLE,", sizeof tmp);
+	if (mode & MODE_CURSOR_BLINKING_SET)
+		strlcat(tmp, "CURSOR_BLINKING_SET,", sizeof tmp);
 	if (mode & MODE_MOUSE_UTF8)
 		strlcat(tmp, "MOUSE_UTF8,", sizeof tmp);
 	if (mode & MODE_MOUSE_SGR)
@@ -807,7 +850,10 @@ screen_mode_to_string(int mode)
 		strlcat(tmp, "KEYS_EXTENDED_2,", sizeof tmp);
 	if (mode & MODE_THEME_UPDATES)
 		strlcat(tmp, "THEME_UPDATES,", sizeof tmp);
-	tmp[strlen(tmp) - 1] = '\0';
+	if (mode & MODE_SYNC)
+		strlcat(tmp, "SYNC,", sizeof tmp);
+	if (*tmp != '\0')
+		tmp[strlen(tmp) - 1] = '\0';
 	return (tmp);
 }
 

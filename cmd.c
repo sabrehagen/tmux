@@ -1,4 +1,4 @@
-/* $OpenBSD$ */
+/* $OpenBSD: cmd.c,v 1.193 2026/12/30 09:31:35 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -71,6 +71,7 @@ extern const struct cmd_entry cmd_lock_server_entry;
 extern const struct cmd_entry cmd_lock_session_entry;
 extern const struct cmd_entry cmd_move_pane_entry;
 extern const struct cmd_entry cmd_move_window_entry;
+extern const struct cmd_entry cmd_new_pane_entry;
 extern const struct cmd_entry cmd_new_session_entry;
 extern const struct cmd_entry cmd_new_window_entry;
 extern const struct cmd_entry cmd_next_layout_entry;
@@ -114,6 +115,7 @@ extern const struct cmd_entry cmd_suspend_client_entry;
 extern const struct cmd_entry cmd_swap_pane_entry;
 extern const struct cmd_entry cmd_swap_window_entry;
 extern const struct cmd_entry cmd_switch_client_entry;
+extern const struct cmd_entry cmd_switch_mode_entry;
 extern const struct cmd_entry cmd_unbind_key_entry;
 extern const struct cmd_entry cmd_unlink_window_entry;
 extern const struct cmd_entry cmd_wait_for_entry;
@@ -163,6 +165,7 @@ const struct cmd_entry *cmd_table[] = {
 	&cmd_lock_session_entry,
 	&cmd_move_pane_entry,
 	&cmd_move_window_entry,
+	&cmd_new_pane_entry,
 	&cmd_new_session_entry,
 	&cmd_new_window_entry,
 	&cmd_next_layout_entry,
@@ -206,6 +209,7 @@ const struct cmd_entry *cmd_table[] = {
 	&cmd_swap_pane_entry,
 	&cmd_swap_window_entry,
 	&cmd_switch_client_entry,
+	&cmd_switch_mode_entry,
 	&cmd_unbind_key_entry,
 	&cmd_unlink_window_entry,
 	&cmd_wait_for_entry,
@@ -216,7 +220,7 @@ const struct cmd_entry *cmd_table[] = {
 struct cmd {
 	const struct cmd_entry	 *entry;
 	struct args		 *args;
-	u_int			  group;
+	int			  flags;
 
 	char			 *file;
 	u_int			  line;
@@ -225,9 +229,6 @@ struct cmd {
 	TAILQ_ENTRY(cmd)	  qentry;
 };
 TAILQ_HEAD(cmds, cmd);
-
-/* Next group number for new command list. */
-static u_int cmd_list_next_group = 1;
 
 /* Log an argument vector. */
 void printflike(3, 4)
@@ -303,7 +304,7 @@ cmd_unpack_argv(char *buf, size_t len, int argc, char ***argv)
 
 	if (argc == 0)
 		return (0);
-	if (argc < 0 || argc > 1000)
+	if (argc < 0 || argc > 1000 || len == 0)
 		return (-1);
 	*argv = xcalloc(argc, sizeof **argv);
 
@@ -398,11 +399,11 @@ cmd_get_args(struct cmd *cmd)
 	return (cmd->args);
 }
 
-/* Get group for command. */
-u_int
-cmd_get_group(struct cmd *cmd)
+/* Get flags for command. */
+int
+cmd_get_flags(struct cmd *cmd)
 {
-	return (cmd->group);
+	return (cmd->flags);
 }
 
 /* Get file and line for command. */
@@ -563,6 +564,7 @@ cmd_copy(struct cmd *cmd, int argc, char **argv)
 	new_cmd = xcalloc(1, sizeof *new_cmd);
 	new_cmd->entry = cmd->entry;
 	new_cmd->args = args_copy(cmd->args, argc, argv);
+	new_cmd->flags = cmd->flags;
 
 	if (cmd->file != NULL)
 		new_cmd->file = xstrdup(cmd->file);
@@ -573,11 +575,11 @@ cmd_copy(struct cmd *cmd, int argc, char **argv)
 
 /* Get a command as a string. */
 char *
-cmd_print(struct cmd *cmd)
+cmd_print(struct cmd *cmd, int escaped)
 {
 	char	*out, *s;
 
-	s = args_print(cmd->args);
+	s = args_print(cmd->args, escaped);
 	if (*s != '\0')
 		xasprintf(&out, "%s %s", cmd->entry->name, s);
 	else
@@ -595,7 +597,6 @@ cmd_list_new(void)
 
 	cmdlist = xcalloc(1, sizeof *cmdlist);
 	cmdlist->references = 1;
-	cmdlist->group = cmd_list_next_group++;
 	cmdlist->list = xcalloc(1, sizeof *cmdlist->list);
 	TAILQ_INIT(cmdlist->list);
 	return (cmdlist);
@@ -605,7 +606,6 @@ cmd_list_new(void)
 void
 cmd_list_append(struct cmd_list *cmdlist, struct cmd *cmd)
 {
-	cmd->group = cmdlist->group;
 	TAILQ_INSERT_TAIL(cmdlist->list, cmd, qentry);
 }
 
@@ -616,7 +616,7 @@ cmd_list_append_all(struct cmd_list *cmdlist, struct cmd_list *from)
 	struct cmd	*cmd;
 
 	TAILQ_FOREACH(cmd, from->list, qentry)
-		cmd->group = cmdlist->group;
+		cmd->flags &= ~CMD_STARTSEQUENCE;
 	TAILQ_CONCAT(cmdlist->list, from->list, qentry);
 }
 
@@ -624,8 +624,11 @@ cmd_list_append_all(struct cmd_list *cmdlist, struct cmd_list *from)
 void
 cmd_list_move(struct cmd_list *cmdlist, struct cmd_list *from)
 {
+	struct cmd	*first = TAILQ_FIRST(from->list);
+
+	if (first != NULL)
+		first->flags |= CMD_STARTSEQUENCE;
 	TAILQ_CONCAT(cmdlist->list, from->list, qentry);
-	cmdlist->group = cmd_list_next_group++;
 }
 
 /* Free a command list. */
@@ -652,7 +655,6 @@ cmd_list_copy(const struct cmd_list *cmdlist, int argc, char **argv)
 	struct cmd	*cmd;
 	struct cmd_list	*new_cmdlist;
 	struct cmd	*new_cmd;
-	u_int		 group = cmdlist->group;
 	char		*s;
 
 	s = cmd_list_print(cmdlist, 0);
@@ -661,10 +663,6 @@ cmd_list_copy(const struct cmd_list *cmdlist, int argc, char **argv)
 
 	new_cmdlist = cmd_list_new();
 	TAILQ_FOREACH(cmd, cmdlist->list, qentry) {
-		if (cmd->group != group) {
-			new_cmdlist->group = cmd_list_next_group++;
-			group = cmd->group;
-		}
 		new_cmd = cmd_copy(cmd, argc, argv);
 		cmd_list_append(new_cmdlist, new_cmd);
 	}
@@ -685,7 +683,7 @@ cmd_list_print(const struct cmd_list *cmdlist, int flags)
 	size_t		 len;
 	const char	*separator;
 	int		 escaped = flags & CMD_LIST_PRINT_ESCAPED;
-	int		 no_groups = flags & CMD_LIST_PRINT_NO_GROUPS;
+	int		 single = flags & CMD_LIST_PRINT_ONESEQUENCE;
 	const char	*single_separator = escaped ? " \\; " : " ; ";
 	const char	*double_separator = escaped ? " \\;\\; " : " ;; ";
 
@@ -693,7 +691,7 @@ cmd_list_print(const struct cmd_list *cmdlist, int flags)
 	buf = xcalloc(1, len);
 
 	TAILQ_FOREACH(cmd, cmdlist->list, qentry) {
-		this = cmd_print(cmd);
+		this = cmd_print(cmd, escaped);
 
 		len += strlen(this) + 6;
 		buf = xrealloc(buf, len);
@@ -702,7 +700,7 @@ cmd_list_print(const struct cmd_list *cmdlist, int flags)
 
 		next = TAILQ_NEXT(cmd, qentry);
 		if (next != NULL) {
-			if (!no_groups && cmd->group != next->group)
+			if (!single && (next->flags & CMD_STARTSEQUENCE))
 				separator = double_separator;
 			else
 				separator = single_separator;
@@ -773,10 +771,12 @@ cmd_mouse_at(struct window_pane *wp, struct mouse_event *m, u_int *xp,
 
 	if (m->statusat == 0 && y >= m->statuslines)
 		y -= m->statuslines;
+	if (m->sideat == 0 && x >= m->sidewidth)
+		x -= m->sidewidth;
 
-	if (x < wp->xoff || x >= wp->xoff + wp->sx)
+	if ((int)x < wp->xoff || (int)x >= wp->xoff + (int)wp->sx)
 		return (-1);
-	if (y < wp->yoff || y >= wp->yoff + wp->sy)
+	if ((int)y < wp->yoff || (int)y >= wp->yoff + (int)wp->sy)
 		return (-1);
 
 	if (xp != NULL)
@@ -828,20 +828,27 @@ cmd_mouse_pane(struct mouse_event *m, struct session **sp,
 		if (!window_has_pane(wl->window, wp))
 			return (NULL);
 	}
+	if (wl->window->modal != NULL && wp != wl->window->modal)
+		return (NULL);
 
 	if (wlp != NULL)
 		*wlp = wl;
 	return (wp);
 }
 
-/* Replace the first %% or %idx in template by s. */
+/*
+ * Replace the first %% or any %idx in template by s. %% is intended for use in
+ * single quotes, so ' is escaped. %%% and %idx% are for double quotes, so a
+ * list of special characters is escaped. %idx is left unescaped.
+ */
 char *
 cmd_template_replace(const char *template, const char *s, int idx)
 {
-	char		 ch, *buf;
-	const char	*ptr, *cp, quote[] = "\"\\$;~";
-	int		 replaced, quoted;
-	size_t		 len;
+	char			 ch, *buf;
+	const char		*ptr, *cp, dquote[] = "\"\\$;~";
+	int			 replaced;
+	size_t			 len, slen;
+	enum { NQ, SQ, DQ }	 quote;
 
 	if (strchr(template, '%') == NULL)
 		return (xstrdup(template));
@@ -855,30 +862,52 @@ cmd_template_replace(const char *template, const char *s, int idx)
 	while (*ptr != '\0') {
 		switch (ch = *ptr++) {
 		case '%':
-			if (*ptr < '1' || *ptr > '9' || *ptr - '0' != idx) {
+			if (*ptr >= '1' && *ptr <= '9' && *ptr - '0' == idx) {
+				ptr++;
+				quote = NQ;
+				if (*ptr == '%') {
+					quote = DQ;
+					ptr++;
+				}
+			} else {
 				if (*ptr != '%' || replaced)
 					break;
 				replaced = 1;
-			}
-			ptr++;
-
-			quoted = (*ptr == '%');
-			if (quoted)
 				ptr++;
+				quote = SQ;
+				if (*ptr == '%') {
+					quote = DQ;
+					ptr++;
+				}
+			}
 
-			buf = xrealloc(buf, len + (strlen(s) * 3) + 1);
+			slen = strlen(s);
+			if (slen >= SIZE_MAX / 4 ||
+			    len > SIZE_MAX - (slen * 4) - 1)
+				fatalx("argument too long");
+			buf = xrealloc(buf, len + (slen * 4) + 1);
 			for (cp = s; *cp != '\0'; cp++) {
-				if (quoted && strchr(quote, *cp) != NULL)
+				if (quote == SQ && *cp == '\'') {
+					buf[len++] = '\'';
+					buf[len++] = '\\';
+					buf[len++] = '\'';
+					buf[len++] = '\'';
+					continue;
+				}
+				if (quote == DQ && strchr(dquote, *cp) != NULL)
 					buf[len++] = '\\';
 				buf[len++] = *cp;
 			}
 			buf[len] = '\0';
 			continue;
 		}
+		if (len > SIZE_MAX - 2)
+			fatalx("argument too long");
 		buf = xrealloc(buf, len + 2);
 		buf[len++] = ch;
 		buf[len] = '\0';
 	}
 
+	log_debug("%s: %s -> %s", __func__, template, buf);
 	return (buf);
 }

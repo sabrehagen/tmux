@@ -1,4 +1,4 @@
-/* $OpenBSD$ */
+/* $OpenBSD: environ.c,v 1.32 2026/11/22 14:17:18 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -152,7 +152,8 @@ environ_clear(struct environ *env, const char *name)
 void
 environ_put(struct environ *env, const char *var, int flags)
 {
-	char	*name, *value;
+	char		*name;
+	const char	*value;
 
 	value = strchr(var, '=');
 	if (value == NULL)
@@ -234,7 +235,7 @@ environ_log(struct environ *env, const char *fmt, ...)
 	char			*prefix;
 
 	va_start(ap, fmt);
-	vasprintf(&prefix, fmt, ap);
+	xvasprintf(&prefix, fmt, ap);
 	va_end(ap);
 
 	RB_FOREACH(envent, environ, env) {

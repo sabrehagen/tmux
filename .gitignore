@@ -7,10 +7,13 @@
 *~
 .deps/
 .dirstamp
+.serena/
+AGENTS.md
 Makefile
 Makefile.in
 aclocal.m4
 autom4te.cache/
+bench/logs/
 cmd-parse.c
 compat/.dirstamp
 config.log
@@ -19,6 +22,8 @@ configure
 core
 etc/
 fuzz/*-fuzzer
+bench/logs/
+regress/logs/
 tags
 tmux
 tmux.1.*
